@@ -11,6 +11,8 @@ export class Connection {
     private round = 0;
     private session = '';
     private pending: Turn[] = [];
+    private sequence = 0;
+    private localIndex = -1;
     private lastReceive = 0;
     private lastSnapshot = 0;
 
@@ -58,6 +60,7 @@ export class Connection {
             this.flushInputs();
         }, 1000 / 60);
     }
+    get pendingTurns(): readonly Turn[] { return this.pending; }
     get connected() { return this.active !== null; }
     get auth() { return this.socket.auth; }
     set auth(value: Socket['auth']) { this.socket.auth = value; }
@@ -73,25 +76,31 @@ export class Connection {
     private receive({ event, data }: Message, peer: Peer) {
         if (event === 'sync') {
             if (!Number.isSafeInteger(data?.connection) || data.connection <= this.connection) return;
+            const sameSession = this.connection > 0;
+            this.pending = sameSession && this.round === data.round
+                ? this.pending.filter(turn => turn.s > data.ack) : [];
+            this.sequence = this.pending.at(-1)?.s ?? data.ack;
+            this.localIndex = data.self;
             this.active = peer;
             this.connection = data.connection;
             this.round = data.round;
-            this.pending = [];
-            this.lastSnapshot = 0;
+            this.lastSnapshot = data.tick;
             this.dispatch('sync', data);
             peer.send('ready', { connection: this.connection });
-            this.dispatch('connect');
+            this.dispatch('connect', sameSession);
         } else {
             if (peer !== this.active) return;
             if (event === 'starting') {
                 this.round = data.round;
                 this.pending = [];
-                this.lastSnapshot = 0;
+                this.sequence = 0;
+                this.lastSnapshot = data.tick;
             } else if (event === 'game_tail') {
                 const state = decodeSnapshot(data);
                 if (!state || state.round !== this.round || state.tick < this.lastSnapshot) return;
                 this.lastSnapshot = state.tick;
-                this.pending = this.pending.filter(turn => turn.s > state.ack);
+                const includesLocal = state.players.some(head => head.index === this.localIndex);
+                this.pending = this.pending.filter(turn => turn.s > state.ack || (turn.t > 0 && !includesLocal));
                 data = state;
             }
             this.dispatch(event, data);
@@ -99,12 +108,12 @@ export class Connection {
         this.lastReceive = performance.now();
     }
     emit(event: Event, data?: any, volatile = false) {
-        if (!this.active) return;
-        if (event === 'input') {
-            if (this.pending.length >= inputWindow) { this.emit('resync'); return; }
-            this.pending.push(data);
-            this.flushInputs();
-        } else this.active.send(event, data, volatile);
+        this.active?.send(event, data, volatile);
+    }
+    sendTurn(direction: Turn['d'], tick: number) {
+        if (this.connection === 0 || this.pending.length >= inputWindow) return;
+        this.pending.push({ s: ++this.sequence, d: direction, t: tick });
+        this.flushInputs();
     }
     private flushInputs() {
         if (!this.active || !this.pending.length) return;

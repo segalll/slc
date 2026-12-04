@@ -1,6 +1,6 @@
 import { InputSequence, encodeSnapshot, snapshotHistory } from "../shared/protocol.js";
 import type { Event, GameSync, Peer, HeadState } from "../shared/protocol.js";
-import { canTurn, turnStart } from "../shared/movement.js";
+import { canTurn, maxPredictionTicks, turnStart } from "../shared/movement.js";
 import { coordToUint16, directionToVector, Direction, gameStatePacket, tickRate, uint16Max, worldStatePacket, isFieldShape } from "../shared/model.js";
 import {
     buildFieldSegments,
@@ -11,7 +11,7 @@ import {
     pointToSegmentDistanceSq,
     getLineCollision
 } from "../shared/geometry.js";
-import type { Point, Segment, PortalPair, PlayerInfo, GameSettings, FieldShape } from "../shared/model.js";
+import type { Point, Segment, PortalPair, PlayerInfo, GameSettings } from "../shared/model.js";
 
 interface Player {
     id: string;
@@ -31,6 +31,8 @@ interface Player {
     pendingReliableState: boolean;
     inputs: InputSequence;
 }
+
+type StepHeads = Map<Player, { index: number; segment: Segment }>;
 
 interface PortalHit {
     point: Point;
@@ -52,6 +54,11 @@ const settingLimits = {
     aspectRatio: { min: 0.2, max: 5.0 }
 } as const;
 
+const defaultSettings: GameSettings = {
+    aspectRatio: 1.5, fieldShape: "rectangle", lineWidth: 0.002, maxPortals: 1,
+    moveSpeed: 0.3, obstacles: false, portals: false
+};
+
 const isNumberInRange = (value: number, limit: { readonly min: number; readonly max: number }) => {
     return typeof value === "number" && Number.isFinite(value) && value >= limit.min && value <= limit.max;
 }
@@ -72,18 +79,12 @@ export class Game {
     private players: Map<string, Player>;
 
     private numPartitions: number = 10; // number of partitions per axis
-    private moveSpeed: number = 0.3;
     private subTickRate: number = 3;
     private tailInterval: number = 1; // send the volatile tail every N ticks (1 = 60Hz); raise to cut bandwidth (clients predict/interpolate the gaps)
     private lagCompEnabled: boolean = true; // apply turns at the client's stamped tick (cancels the prediction corner-snap)
-    private maxRewindTicks: number = 15;    // cap on how far back a turn may be rewound (~250ms), for sanity / anti-abuse
-    private aspectRatio: number = 1.5;
-    private fieldShape: FieldShape = "rectangle";
-    private lineWidth: number = 0.002;
-    private fieldSegments: Segment[] = buildFieldSegments(this.aspectRatio, this.fieldShape);
-    private obstacles: boolean = false;
-    private portals: boolean = false;
-    private maxPortals: number = 1;
+    private settings = { ...defaultSettings };
+    private settingsTick = 0;
+    private fieldSegments: Segment[] = buildFieldSegments(this.settings.aspectRatio, this.settings.fieldShape);
     private worldSegments: Segment[] = [];
     private portalPairs: PortalPair[] = [];
     private portalCapSegments: Segment[] = [];
@@ -91,13 +92,6 @@ export class Game {
     private minSpawnDistanceFromEdge: number = 0.1;
     private minSpawnDistanceFromObstacle: number = 0.12;
 
-    private static readonly defaultMoveSpeed = 0.3;
-    private static readonly defaultLineWidth = 0.002;
-    private static readonly defaultAspectRatio = 1.5;
-    private static readonly defaultFieldShape: FieldShape = "rectangle";
-    private static readonly defaultObstacles = false;
-    private static readonly defaultPortals = false;
-    private static readonly defaultMaxPortals = 1;
     private static readonly countdownDuration = 3000;
 
     private playing: boolean = false;
@@ -126,116 +120,58 @@ export class Game {
         }
     }
 
-    getSettings(): GameSettings {
-        return {
-            aspectRatio: this.aspectRatio,
-            fieldShape: this.fieldShape,
-            lineWidth: this.lineWidth,
-            maxPortals: this.maxPortals,
-            moveSpeed: this.moveSpeed,
-            obstacles: this.obstacles,
-            portals: this.portals
-        };
-    }
+    getSettings(): GameSettings { return { ...this.settings }; }
 
-    updateSettings(settings: Partial<GameSettings>) {
-        if (settings.fieldShape !== undefined && !isFieldShape(settings.fieldShape)) return;
-        if (settings.obstacles !== undefined && typeof settings.obstacles !== 'boolean') return;
-        if (settings.portals !== undefined && typeof settings.portals !== 'boolean') return;
-        let moveSpeed = this.moveSpeed;
-        let lineWidth = this.lineWidth;
-        let aspectRatio = this.aspectRatio;
-        let fieldShape = this.fieldShape;
-        let obstacles = this.obstacles;
-        let portals = this.portals;
-        let maxPortals = this.maxPortals;
-        let changed = false;
-        let worldChanged = false;
-        let obstaclesChanged = false;
-        let portalsChanged = false;
-        let portalGenerationChanged = false;
-        let fieldChanged = false;
+    updateSettings(changes: Partial<GameSettings>) {
+        const previous = this.settings;
+        const { aspectRatio, fieldShape, lineWidth, maxPortals, moveSpeed, obstacles, portals } = { ...previous, ...changes };
+        if (!isFieldShape(fieldShape) || typeof obstacles !== 'boolean' || typeof portals !== 'boolean' ||
+            !isNumberInRange(aspectRatio, settingLimits.aspectRatio) ||
+            !isNumberInRange(lineWidth, settingLimits.lineWidth) ||
+            !isNumberInRange(moveSpeed, settingLimits.moveSpeed) ||
+            !isIntegerInRange(maxPortals, settingLimits.maxPortals)) return;
+        const fieldChanged = aspectRatio !== previous.aspectRatio || fieldShape !== previous.fieldShape;
+        const gridChanged = aspectRatio !== previous.aspectRatio || lineWidth !== previous.lineWidth;
+        const portalSettingsChanged = portals !== previous.portals || maxPortals !== previous.maxPortals;
+        if (!fieldChanged && !gridChanged && !portalSettingsChanged && obstacles === previous.obstacles && moveSpeed === previous.moveSpeed) return;
 
-        if (settings.moveSpeed !== undefined) {
-            if (!isNumberInRange(settings.moveSpeed, settingLimits.moveSpeed)) return;
-            moveSpeed = settings.moveSpeed;
-            changed = true;
-        }
-        if (settings.lineWidth !== undefined) {
-            if (!isNumberInRange(settings.lineWidth, settingLimits.lineWidth)) return;
-            lineWidth = settings.lineWidth;
-            changed = true;
-            worldChanged = true;
-        }
-        if (settings.aspectRatio !== undefined) {
-            if (!isNumberInRange(settings.aspectRatio, settingLimits.aspectRatio)) return;
-            aspectRatio = settings.aspectRatio;
-            changed = true;
-            worldChanged = true;
-            fieldChanged = true;
-        }
-        if (settings.fieldShape !== undefined) {
-            fieldShape = settings.fieldShape;
-            changed = true;
-            fieldChanged = true;
-        }
-        if (settings.obstacles !== undefined) {
-            obstacles = settings.obstacles;
-            changed = true;
-            worldChanged = true;
-            obstaclesChanged = true;
-        }
-        if (settings.portals !== undefined) {
-            portals = settings.portals;
-            changed = true;
-            worldChanged = true;
-            portalsChanged = true;
-        }
-        if (settings.maxPortals !== undefined) {
-            if (!isIntegerInRange(settings.maxPortals, settingLimits.maxPortals)) return;
-            maxPortals = settings.maxPortals;
-            changed = true;
-            portalGenerationChanged = true;
-        }
-        if (!changed) {
-            return;
+        this.settings = { aspectRatio, fieldShape, lineWidth, maxPortals, moveSpeed, obstacles, portals };
+        this.settingsTick = this.tick;
+        if (fieldChanged) this.rebuildFieldSegments();
+        if (gridChanged) {
+            for (const player of this.players.values()) player.fieldPartitions = this.indexSegments(player.segments);
         }
 
-        this.moveSpeed = moveSpeed;
-        this.lineWidth = lineWidth;
-        this.aspectRatio = aspectRatio;
-        this.fieldShape = fieldShape;
-        this.obstacles = obstacles;
-        this.portals = portals;
-        this.maxPortals = maxPortals;
-        if (fieldChanged) {
-            this.rebuildFieldSegments();
+        const inRound = this.playing || this.roundStartTime !== null;
+        let walls = this.worldSegments;
+        if (obstacles !== previous.obstacles) walls = obstacles && inRound ? this.buildRandomObstacles() : [];
+        else if (fieldChanged && walls.length) walls = walls.filter(wall => isSegmentInField(wall, this.fieldSegments));
+        const wallsChanged = walls !== this.worldSegments;
+        if (wallsChanged || gridChanged) this.setWorldSegments(walls);
+
+        let pairs = this.portalPairs;
+        if ((fieldChanged || wallsChanged || lineWidth !== previous.lineWidth) && pairs.length) {
+            pairs = pairs.filter(pair => pair.every(segment => this.isPortalSegmentClear(segment, [], 0)));
         }
-        if (worldChanged) {
-            this.rebuildWorldPartitions();
-            this.setPortalPairs(this.portalPairs);
-        }
-        this.broadcast("game_settings", this.getSettings());
-        if ((obstaclesChanged || portalsChanged || portalGenerationChanged || fieldChanged) && !this.playing) {
-            if (this.roundStartTime !== null) {
-                this.buildRoundWorld();
-            } else {
-                this.setWorldSegments([]);
-                this.setPortalPairs([]);
+        if (portalSettingsChanged) {
+            pairs = portals ? pairs.slice(0, maxPortals) : [];
+            if (portals && inRound && (!previous.portals || maxPortals > previous.maxPortals)) {
+                pairs = this.buildRandomPortalPairs(pairs);
             }
-            this.sendWorldState();
-        } else if (worldChanged && (this.worldSegments.length > 0 || this.portalPairs.length > 0)) {
-            this.sendWorldState();
         }
+        const pairsChanged = pairs !== this.portalPairs;
+        if (pairsChanged) this.setPortalPairs(pairs);
+        this.broadcast("game_settings", this.settings);
+        if (wallsChanged || pairsChanged) this.sendWorldState();
     }
 
     private segmentToPartitions(segment: Segment): number[] {
-        const partitionSizeX = 2 * this.aspectRatio / this.numPartitions;
+        const partitionSizeX = 2 * this.settings.aspectRatio / this.numPartitions;
         const partitionSizeY = 2.0 / this.numPartitions;
-        const minX = Math.floor((Math.min(segment[0][0], segment[1][0]) - this.lineWidth + this.aspectRatio) / partitionSizeX);
-        const maxX = Math.floor((Math.max(segment[0][0], segment[1][0]) + this.lineWidth + this.aspectRatio) / partitionSizeX);
-        const minY = Math.floor((Math.min(segment[0][1], segment[1][1]) - this.lineWidth + 1.0) / partitionSizeY);
-        const maxY = Math.floor((Math.max(segment[0][1], segment[1][1]) + this.lineWidth + 1.0) / partitionSizeY);
+        const minX = Math.floor((Math.min(segment[0][0], segment[1][0]) - this.settings.lineWidth + this.settings.aspectRatio) / partitionSizeX);
+        const maxX = Math.floor((Math.max(segment[0][0], segment[1][0]) + this.settings.lineWidth + this.settings.aspectRatio) / partitionSizeX);
+        const minY = Math.floor((Math.min(segment[0][1], segment[1][1]) - this.settings.lineWidth + 1.0) / partitionSizeY);
+        const maxY = Math.floor((Math.max(segment[0][1], segment[1][1]) + this.settings.lineWidth + 1.0) / partitionSizeY);
         const partitions = new Set<number>();
         const addPartition = (x: number, y: number) => {
             if (x >= 0 && x < this.numPartitions && y >= 0 && y < this.numPartitions) {
@@ -266,29 +202,28 @@ export class Game {
     }
 
     private rebuildFieldSegments() {
-        this.fieldSegments = buildFieldSegments(this.aspectRatio, this.fieldShape);
+        this.fieldSegments = buildFieldSegments(this.settings.aspectRatio, this.settings.fieldShape);
     }
 
     private setWorldSegments(segments: Segment[]) {
         this.worldSegments = segments;
-        this.rebuildWorldPartitions();
+        this.worldPartitions = this.indexSegments(segments);
     }
 
     private setPortalPairs(pairs: PortalPair[]) {
         this.portalPairs = pairs;
-        this.portalCapSegments = pairs.flatMap(pair => pair.flatMap(segment => getPortalCapSegments(segment, this.lineWidth)));
+        this.portalCapSegments = pairs.flatMap(pair => pair.flatMap(segment => getPortalCapSegments(segment, this.settings.lineWidth)));
     }
 
     private buildRoundWorld() {
-        this.setWorldSegments(this.obstacles ? this.buildRandomObstacles() : []);
-        this.setPortalPairs(this.portals ? this.buildRandomPortalPairs() : []);
+        this.setWorldSegments(this.settings.obstacles ? this.buildRandomObstacles() : []);
+        this.setPortalPairs(this.settings.portals ? this.buildRandomPortalPairs() : []);
     }
 
-    private rebuildWorldPartitions() {
-        this.worldPartitions = this.createPartitionGrid();
-        for (let i = 0; i < this.worldSegments.length; i++) {
-            this.addSegmentToPartitions(this.worldPartitions, i, this.worldSegments[i]);
-        }
+    private indexSegments(segments: Segment[]) {
+        const partitions = this.createPartitionGrid();
+        segments.forEach((segment, index) => this.addSegmentToPartitions(partitions, index, segment));
+        return partitions;
     }
 
     private buildRandomObstacles(): Segment[] {
@@ -308,7 +243,7 @@ export class Game {
         for (let i = 0; i < 64; i++) {
             const center = this.getRandomFieldPoint(fieldMargin);
             const angle = Math.random() * Math.PI * 2;
-            const length = getFieldMinRadius(this.aspectRatio) * (0.25 + Math.random() * 0.35);
+            const length = getFieldMinRadius(this.settings.aspectRatio) * (0.25 + Math.random() * 0.35);
             const dx = Math.cos(angle) * length / 2;
             const dy = Math.sin(angle) * length / 2;
             const segment: Segment = [[center[0] - dx, center[1] - dy], [center[0] + dx, center[1] + dy]];
@@ -319,11 +254,10 @@ export class Game {
         return null;
     }
 
-    private buildRandomPortalPairs(): PortalPair[] {
-        const pairs: PortalPair[] = [];
-        const existingSegments: Segment[] = [];
-        const pairCount = this.maxPortals === 0 ? 0 : 1 + Math.floor(Math.random() * this.maxPortals);
-        for (let i = 0; i < pairCount; i++) {
+    private buildRandomPortalPairs(pairs: PortalPair[] = []): PortalPair[] {
+        const existingSegments = pairs.flat();
+        const pairCount = this.settings.maxPortals === 0 ? 0 : 1 + Math.floor(Math.random() * this.settings.maxPortals);
+        for (let i = pairs.length; i < pairCount; i++) {
             const pair = this.buildRandomPortalPair(existingSegments);
             if (pair) {
                 pairs.push(pair);
@@ -334,7 +268,7 @@ export class Game {
     }
 
     private buildRandomPortalPair(existingSegments: Segment[]): PortalPair | null {
-        const length = getFieldMinRadius(this.aspectRatio) * (0.18 + Math.random() * 0.16);
+        const length = getFieldMinRadius(this.settings.aspectRatio) * (0.18 + Math.random() * 0.16);
         const first = this.buildRandomPortalSegment(existingSegments, length);
         if (!first) {
             return null;
@@ -373,15 +307,15 @@ export class Game {
     }
 
     private getMinPortalPairDistanceSq() {
-        const distance = getFieldMinRadius(this.aspectRatio) * 0.6;
+        const distance = getFieldMinRadius(this.settings.aspectRatio) * 0.6;
         return distance * distance;
     }
 
     private isPortalSegmentClear(segment: Segment, existingSegments: Segment[], fieldMargin: number) {
-        const candidateSegments = [segment, ...getPortalCapSegments(segment, this.lineWidth)];
+        const candidateSegments = [segment, ...getPortalCapSegments(segment, this.settings.lineWidth)];
         const blockingSegments = [
             ...this.worldSegments,
-            ...existingSegments.flatMap(segment => [segment, ...getPortalCapSegments(segment, this.lineWidth)])
+            ...existingSegments.flatMap(segment => [segment, ...getPortalCapSegments(segment, this.settings.lineWidth)])
         ];
         if (candidateSegments.some(segment => !isSegmentInField(segment, this.fieldSegments, fieldMargin))) {
             return false;
@@ -400,7 +334,7 @@ export class Game {
         let point: Point = [0, 0];
         for (let i = 0; i < 64; i++) {
             point = [
-                Math.random() * 2 * this.aspectRatio - this.aspectRatio,
+                Math.random() * 2 * this.settings.aspectRatio - this.settings.aspectRatio,
                 Math.random() * 2 - 1
             ];
             if (isPointInField(point, this.fieldSegments, margin)) {
@@ -411,10 +345,10 @@ export class Game {
     }
 
     private getFieldMargin() {
-        if (this.fieldShape === "rectangle") {
+        if (this.settings.fieldShape === "rectangle") {
             return this.minSpawnDistanceFromEdge;
         }
-        return Math.min(this.minSpawnDistanceFromEdge, getFieldMinRadius(this.aspectRatio) * 0.25);
+        return Math.min(this.minSpawnDistanceFromEdge, getFieldMinRadius(this.settings.aspectRatio) * 0.25);
     }
 
     private getSpawnPoint(): Point {
@@ -449,32 +383,20 @@ export class Game {
     }
 
     private getBoundaryCollision(oldEnd: Point, newEnd: Point): Point | null {
-        if (isPointInField(newEnd, this.fieldSegments, this.lineWidth)) {
-            return null;
-        }
-
         const movement: Segment = [oldEnd, newEnd];
-        let closestCollision: Point | null = null;
-        let closestDistSq = Infinity;
+        let hit: Point | null = null;
         for (const boundary of this.fieldSegments) {
             const collision = this.lineToLineCollision(movement, boundary);
-            if (!collision) {
-                continue;
-            }
-
-            const dx = collision[0] - oldEnd[0];
-            const dy = collision[1] - oldEnd[1];
-            const distSq = dx * dx + dy * dy;
-            if (distSq < closestDistSq) {
-                closestDistSq = distSq;
-                closestCollision = collision;
+            if (collision) {
+                hit = collision;
+                movement[1] = collision;
             }
         }
-        return closestCollision ?? oldEnd;
+        return hit ?? (isPointInField(newEnd, this.fieldSegments) ? null : oldEnd);
     }
 
     private lineToLineCollision(line1: Segment, line2: Segment): Point | null {
-        return getLineCollision(line1, line2, this.lineWidth);
+        return getLineCollision(line1, line2, this.settings.lineWidth);
     }
 
     private getPortalNormal(segment: Segment): Point {
@@ -560,7 +482,8 @@ export class Game {
         oldSegmentEnd: Point,
         newSegmentEnd: Point,
         partitions: number[],
-        ignoredPortal?: IgnoredPortal
+        ignoredPortal?: IgnoredPortal,
+        stepHeads?: StepHeads
     ): Point | null {
         const consideredSegment = [ oldSegmentEnd, newSegmentEnd ] as Segment;
         let closestCollision: Point | null = null;
@@ -586,7 +509,10 @@ export class Game {
                         continue;
                     }
 
-                    considerCollision(this.lineToLineCollision(consideredSegment, player2.segments[segmentIndex]));
+                    const before = player2 !== player ? stepHeads?.get(player2) : undefined;
+                    if (before && segmentIndex > before.index) continue;
+                    const trail = before && segmentIndex === before.index ? before.segment : player2.segments[segmentIndex];
+                    considerCollision(this.lineToLineCollision(consideredSegment, trail));
                 }
             }
             for (const segmentIndex of this.worldPartitions[partition]) {
@@ -624,7 +550,7 @@ export class Game {
 
             player.direction = Math.floor(Math.random() * 4);
             const directionVector = directionToVector(player.direction);
-            const endPoint: Point = [ startPoint[0] + directionVector[0] * this.lineWidth, startPoint[1] + directionVector[1] * this.lineWidth ];
+            const endPoint: Point = [ startPoint[0] + directionVector[0] * this.settings.lineWidth, startPoint[1] + directionVector[1] * this.settings.lineWidth ];
             const segment = [ startPoint, endPoint ] as Segment;
 
             player.segments = [segment];
@@ -701,7 +627,8 @@ export class Game {
         const receiver = this.players.get(id)!;
         for (const player of this.players.values()) receiver.lastSentSegmentIndices.set(player.id, Math.max(0, player.segments.length - 1));
         return structuredClone({ round: this.round, tick: this.tick, ack: receiver.inputs.ack,
-            playing: this.playing, startsAt: this.roundStartTime, settings: this.getSettings(), self: receiver.index,
+            playing: this.playing, startsAt: this.roundStartTime, settings: this.settings,
+            self: receiver.index,
             world: this.worldSegments, portals: this.portalPairs,
             players: [...this.players.values()].map(p => ({ id: p.id, index: p.index, name: p.name,
                 color: p.color, score: p.score, segments: p.segments, direction: p.direction, dead: p.dead })) });
@@ -718,14 +645,11 @@ export class Game {
         this.broadcast("remove", id);
 
         if (this.players.size === 0) {
-            this.moveSpeed = Game.defaultMoveSpeed;
-            this.lineWidth = Game.defaultLineWidth;
-            this.aspectRatio = Game.defaultAspectRatio;
-            this.fieldShape = Game.defaultFieldShape;
+            this.settings = { ...defaultSettings };
+            this.playing = false;
+            this.roundStartTime = null;
+            this.prevAlive = [];
             this.rebuildFieldSegments();
-            this.obstacles = Game.defaultObstacles;
-            this.portals = Game.defaultPortals;
-            this.maxPortals = Game.defaultMaxPortals;
             this.setWorldSegments([]);
             this.setPortalPairs([]);
             this.nextPlayerIndex = 0;
@@ -755,11 +679,9 @@ export class Game {
         }
 
         const player = this.players.get(id)!;
+        if (player.dead) return;
         if (!this.playing) {
-            player.startingDirection = direction;
-            return;
-        }
-        if (player.dead) {
+            if (this.roundStartTime !== null) player.startingDirection = direction;
             return;
         }
 
@@ -776,7 +698,7 @@ export class Game {
     // prediction, cancelling the corner-snap. Rewind is bounded by the segment length and maxRewindTicks.
     private turnWithLagComp(player: Player, direction: Direction, clientTick: number): boolean {
         const rewindTicks = this.lagCompEnabled && clientTick > 0
-            ? Math.min(Math.max(this.tick - clientTick, 0), this.maxRewindTicks)
+            ? Math.min(Math.max(this.tick - clientTick, 0), this.tick - this.settingsTick, maxPredictionTicks)
             : 0;
         if (rewindTicks <= 0) {
             return this.addSegment(player, direction);
@@ -793,7 +715,7 @@ export class Game {
         const start = last[0];
         const head = last[1];
         const maxRewind = Math.hypot(head[0] - start[0], head[1] - start[1]);
-        const rewoundDistance = Math.min(this.moveSpeed * rewindTicks / tickRate, maxRewind);
+        const rewoundDistance = Math.min(this.settings.moveSpeed * rewindTicks / tickRate, maxRewind);
 
         head[0] -= lastDirection[0] * rewoundDistance;
         head[1] -= lastDirection[1] * rewoundDistance;
@@ -820,21 +742,13 @@ export class Game {
         if (!canTurn(player.direction, direction)) return false;
         player.pendingReliableState = true;
         const lastEnd = player.segments[player.segments.length - 1][1];
-        const newPoint = turnStart(lastEnd, player.direction, direction, this.lineWidth);
+        const newPoint = turnStart(lastEnd, player.direction, direction, this.settings.lineWidth);
         player.direction = direction;
         player.segments.push([ newPoint, [newPoint[0], newPoint[1]] ] as Segment);
         return true;
     }
 
-    private extendLastSegment(player: Player, duration: number) {
-        if (player.dead) {
-            return;
-        }
-
-        this.movePlayer(player, duration * this.moveSpeed / 1000);
-    }
-
-    private movePlayer(player: Player, distance: number, portalDepth: number = 0) {
+    private movePlayer(player: Player, distance: number, stepHeads?: StepHeads, portalDepth = 0) {
         if (player.dead || distance <= 0) {
             return;
         }
@@ -851,12 +765,7 @@ export class Game {
         }
 
         const boundaryCollision = this.getBoundaryCollision(oldSegmentEnd, lastSegment[1]);
-        if (boundaryCollision) {
-            lastSegment[1] = boundaryCollision;
-            player.dead = true;
-            player.pendingReliableState = true;
-            return;
-        }
+        if (boundaryCollision) lastSegment[1] = boundaryCollision;
 
         const newPartitions = this.segmentToPartitions([ oldSegmentEnd, lastSegment[1] ]);
         for (const partition of newPartitions) {
@@ -864,11 +773,12 @@ export class Game {
         }
 
         const ignoredPortal = portalHit ? { pairIndex: portalHit.pairIndex, side: portalHit.side } : undefined;
-        const closestCollision = this.getClosestTrailCollision(player, oldSegmentEnd, lastSegment[1], newPartitions, ignoredPortal);
-        if (closestCollision) {
+        const closestCollision = this.getClosestTrailCollision(player, oldSegmentEnd, lastSegment[1], newPartitions, ignoredPortal, stepHeads);
+        const stop = closestCollision ?? boundaryCollision;
+        if (stop) {
             player.dead = true;
             player.pendingReliableState = true;
-            lastSegment[1] = closestCollision;
+            lastSegment[1] = stop;
             return;
         }
 
@@ -877,7 +787,7 @@ export class Game {
             const dx = portalHit.point[0] - oldSegmentEnd[0];
             const dy = portalHit.point[1] - oldSegmentEnd[1];
             const remainingDistance = distance - Math.hypot(dx, dy);
-            this.movePlayer(player, remainingDistance, portalDepth + 1);
+            this.movePlayer(player, remainingDistance, stepHeads, portalDepth + 1);
         }
     }
 
@@ -889,18 +799,24 @@ export class Game {
 
         const directionVector = directionToVector(portalHit.exitDirection);
         const startPoint: Point = [
-            portalHit.exitPoint[0] + directionVector[0] * this.lineWidth * 2,
-            portalHit.exitPoint[1] + directionVector[1] * this.lineWidth * 2
+            portalHit.exitPoint[0] + directionVector[0] * this.settings.lineWidth * 2,
+            portalHit.exitPoint[1] + directionVector[1] * this.settings.lineWidth * 2
         ];
         player.direction = portalHit.exitDirection;
         player.segments.push([startPoint, [startPoint[0], startPoint[1]]] as Segment);
         player.pendingReliableState = true;
     }
 
-    private writeSegment(view: DataView, offset: number, segment: Segment) {
-        view.setUint16(offset + worldStatePacket.segmentStartXOffset, coordToUint16(segment[0][0], -this.aspectRatio, this.aspectRatio), true);
+    private trailExtent(players: { segments: Segment[] }[]) {
+        const aspect = this.settings.aspectRatio;
+        const outside = players.some(player => player.segments.some(([a, b]) => Math.abs(a[0]) > aspect || Math.abs(b[0]) > aspect));
+        return outside ? settingLimits.aspectRatio.max : aspect;
+    }
+
+    private writeSegment(view: DataView, offset: number, segment: Segment, extent = this.settings.aspectRatio) {
+        view.setUint16(offset + worldStatePacket.segmentStartXOffset, coordToUint16(segment[0][0], -extent, extent), true);
         view.setUint16(offset + worldStatePacket.segmentStartYOffset, coordToUint16(segment[0][1], -1.0, 1.0), true);
-        view.setUint16(offset + worldStatePacket.segmentEndXOffset, coordToUint16(segment[1][0], -this.aspectRatio, this.aspectRatio), true);
+        view.setUint16(offset + worldStatePacket.segmentEndXOffset, coordToUint16(segment[1][0], -extent, extent), true);
         view.setUint16(offset + worldStatePacket.segmentEndYOffset, coordToUint16(segment[1][1], -1.0, 1.0), true);
     }
 
@@ -921,9 +837,12 @@ export class Game {
         if (playerData.length === 0) return;
 
         const headerSize = gameStatePacket.headerBytes + playerData.length * gameStatePacket.playerHeaderBytes;
-        const buffer = new ArrayBuffer(headerSize + totalSegments * gameStatePacket.segmentBytes);
+        const extent = this.trailExtent(playerData);
+        const segmentEnd = headerSize + totalSegments * gameStatePacket.segmentBytes;
+        const buffer = new ArrayBuffer(segmentEnd + (extent === this.settings.aspectRatio ? 0 : Float32Array.BYTES_PER_ELEMENT));
         const view = new DataView(buffer);
 
+        if (segmentEnd < buffer.byteLength) view.setFloat32(segmentEnd, extent, true);
         view.setUint32(gameStatePacket.roundOffset, this.round, true);
         view.setUint32(gameStatePacket.tickOffset, this.tick, true);
         view.setUint8(gameStatePacket.playerCountOffset, playerData.length);
@@ -938,7 +857,7 @@ export class Game {
             offset += gameStatePacket.playerHeaderBytes;
 
             for (const segment of segments) {
-                this.writeSegment(view, segmentOffset, segment);
+                this.writeSegment(view, segmentOffset, segment, extent);
                 segmentOffset += gameStatePacket.segmentBytes;
             }
         }
@@ -980,31 +899,54 @@ export class Game {
         }));
         // 30 heads with three recent segments fit below 1 KB, including framing.
         const start = this.snapshotPage++ % Math.max(1, Math.ceil(players.length / 30)) * 30;
+        const page = players.slice(start, start + 30);
+        const extent = this.trailExtent(page);
         for (const receiver of this.players.values()) {
             receiver.peer.send('game_tail', encodeSnapshot({ round: this.round, tick: this.tick,
-                ack: receiver.inputs.ack, playing: this.playing, players: players.slice(start, start + 30) }, this.aspectRatio), true);
+                ack: receiver.inputs.ack, playing: this.playing, players: page }, extent), true);
         }
     }
 
     private processSubTick() {
-        const alive: string[] = [];
+        const heads: StepHeads = new Map();
         for (const player of this.players.values()) {
-            if (!player.dead) {
-                alive.push(player.id);
-                this.extendLastSegment(player, 1000 / (tickRate * this.subTickRate));
+            if (player.dead) continue;
+            const index = player.segments.length - 1;
+            const [start, end] = player.segments[index];
+            heads.set(player, { index, segment: [start, [...end]] });
+        }
+        if (heads.size <= 1) return [...heads.keys()].map(player => player.id);
+        const sweeps: { player: Player; path: Segment }[] = [];
+        for (const [player, before] of heads) {
+            this.movePlayer(player, this.settings.moveSpeed / (tickRate * this.subTickRate), heads);
+            for (let i = before.index; i < player.segments.length; i++) {
+                const [start, end] = player.segments[i];
+                sweeps.push({ player, path: [i === before.index ? before.segment[1] : start, end] });
             }
         }
-        return alive;
+        for (let i = 0; i < sweeps.length; i++) {
+            const a = sweeps[i];
+            for (let j = i + 1; j < sweeps.length; j++) {
+                const b = sweeps[j];
+                if (a.player === b.player) continue;
+                if (this.lineToLineCollision(a.path, b.path) || this.lineToLineCollision(b.path, a.path)) {
+                    a.player.dead = b.player.dead = true;
+                    a.player.pendingReliableState = b.player.pendingReliableState = true;
+                }
+            }
+        }
+        return [...heads.keys()].filter(player => !player.dead).map(player => player.id);
     }
 
     private beginPlaying() {
         for (const player of this.players.values()) {
-            if (player.startingDirection !== null) {
+            if (!player.dead && player.startingDirection !== null) {
                 player.direction = player.startingDirection;
                 const directionVector = directionToVector(player.direction);
                 const startPoint = player.segments[0][0];
-                const endPoint: Point = [ startPoint[0] + directionVector[0] * this.lineWidth, startPoint[1] + directionVector[1] * this.lineWidth ];
+                const endPoint: Point = [ startPoint[0] + directionVector[0] * this.settings.lineWidth, startPoint[1] + directionVector[1] * this.settings.lineWidth ];
                 player.segments = [[ startPoint, endPoint ] as Segment];
+                this.addSegmentToPartitions(player.fieldPartitions, 0, player.segments[0]);
                 this.resetSentSegments(player);
             }
         }
@@ -1059,19 +1001,6 @@ export class Game {
                     player.pendingReliableState = false;
                     this.sendGameState(player);
                 }
-                let worldStateChanged = false;
-                if (!this.obstacles && this.worldSegments.length > 0) {
-                    this.setWorldSegments([]);
-                    worldStateChanged = true;
-                }
-                if (!this.portals && this.portalPairs.length > 0) {
-                    this.setPortalPairs([]);
-                    worldStateChanged = true;
-                }
-                if (worldStateChanged) {
-                    this.sendWorldState();
-                }
-
                 this.prevAlive = alive;
                 this.sendSnapshots();
                 return;

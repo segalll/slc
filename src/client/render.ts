@@ -1,10 +1,11 @@
 import { Direction, gameStatePacket, uint16ToCoord, worldStatePacket } from "../shared/model";
 import { buildFieldSegments, getPortalCapSegments, segmentToQuad } from "../shared/geometry";
 import type { FieldShape, GameSettings, PlayerInfo, Segment } from "../shared/model";
+import type { Connection } from "./connection.js";
 import type { Clock } from "./clock";
 import { MotionHistory, PlayoutClock } from "./motion.js";
 import { snapshotHistory, inputWindow } from "../shared/protocol.js";
-import type { GameSync, Snapshot, Turn } from "../shared/protocol.js";
+import type { GameSync, Snapshot } from "../shared/protocol.js";
 import { canTurn, predictTrail } from "../shared/movement.js";
 
 interface Player {
@@ -74,11 +75,11 @@ export class Renderer {
     private players: Map<string, Player>;
     private indexToId: Map<number, string>;
     private fieldShape: FieldShape = "rectangle";
-    private fieldSegmentCount: number = 0;
+    private fieldSegments: Segment[] = [];
     private worldSegments: Segment[] = [];
     private portalSegments: Segment[] = [];
     private portalPairCount: number = 0;
-    private portalCapSegmentCount: number = 0;
+    private portalCaps: Segment[] = [];
 
     private aspectRatio: number;
     private lineWidth: number = 0.002;
@@ -89,8 +90,6 @@ export class Renderer {
     private playout = new PlayoutClock();
     private clock: Clock | null = null;
     private moveSpeed = 0.3;
-    private inputSeq = 0;
-    private pendingTurns: Turn[] = [];
     private renderLoopStarted = false;
     private inCountdown = false;
     private startsAt: number | null = null;
@@ -100,7 +99,7 @@ export class Renderer {
 
     private namesElement: HTMLElement;
 
-    constructor(aspectRatio: number) {
+    constructor(aspectRatio: number, private connection: Connection) {
         const canvas = document.getElementById('game') as HTMLCanvasElement;
         const gl = canvas.getContext('webgl2') as WebGL2RenderingContext;
         this.gl = gl;
@@ -342,8 +341,6 @@ export class Renderer {
         this.inCountdown = info.startsAt !== null;
         this.playing = false;
         this.playout = new PlayoutClock();
-        this.pendingTurns = [];
-        this.inputSeq = 0;
         for (const player of this.players.values()) {
             player.motion = new MotionHistory();
             player.segments = player.motion.segments;
@@ -357,7 +354,6 @@ export class Renderer {
         this.updateGameSettings(state.settings);
         this.prepareRound(state);
         this.playing = state.playing;
-        this.inputSeq = state.ack;
         this.localIndex = state.self;
         for (const id of this.players.keys()) {
             if (!state.players.some(player => player.id === id)) this.removePlayer(id);
@@ -403,20 +399,12 @@ export class Renderer {
         return id ? this.players.get(id) : undefined;
     }
 
-    // Called on every local direction input. Assigns a sequence number, predicts the turn locally if
-    // valid, and returns the sequence for the caller to send to the server.
-    onLocalTurn(direction: Direction): { seq: number; tick: number } {
-        const seq = ++this.inputSeq;
-        let tick = 0; // 0 tells the server not to lag-compensate (no local prediction happened)
+    turnTick(direction: Direction): number | null {
         const local = this.getLocalPlayer();
-        if (this.playing && this.clock?.synced && local && !local.dead && !this.inCountdown && local.motion.head) {
-            const dir = this.pendingTurns.at(-1)?.d ?? local.motion.head.direction;
-            if (canTurn(dir, direction)) {
-                tick = this.clock.serverTickNow();
-                this.pendingTurns.push({ s: seq, d: direction, t: tick });
-            }
-        }
-        return { seq, tick };
+        if (!this.playing || !this.clock?.synced || this.inCountdown || !local?.motion.head) return 0;
+        if (local.dead) return null;
+        const pending = this.connection.pendingTurns.findLast(turn => turn.t > 0);
+        return canTurn(pending?.d ?? local.motion.head.direction, direction) ? this.clock.serverTickNow() : 0;
     }
 
     modifyPlayer(playerInfo: PlayerInfo) {
@@ -526,10 +514,9 @@ export class Renderer {
     }
 
     private updateFieldSegments() {
-        const fieldSegments = buildFieldSegments(this.aspectRatio, this.fieldShape);
-        this.fieldSegmentCount = fieldSegments.length;
+        this.fieldSegments = buildFieldSegments(this.aspectRatio, this.fieldShape);
         this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.fieldVbo);
-        this.gl.bufferData(this.gl.ARRAY_BUFFER, this.segmentsToVertices(fieldSegments), this.gl.STATIC_DRAW);
+        this.gl.bufferData(this.gl.ARRAY_BUFFER, this.segmentsToVertices(this.fieldSegments), this.gl.STATIC_DRAW);
     }
 
     private uploadPlayerSegments(player: Player, startIndex: number = 0) {
@@ -557,10 +544,9 @@ export class Renderer {
         this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.portalVbo);
         this.gl.bufferData(this.gl.ARRAY_BUFFER, this.segmentsToVertices(this.portalSegments), this.gl.STATIC_DRAW);
 
-        const capSegments = this.buildPortalCapSegments();
-        this.portalCapSegmentCount = capSegments.length;
+        this.portalCaps = this.buildPortalCapSegments();
         this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.portalCapVbo);
-        this.gl.bufferData(this.gl.ARRAY_BUFFER, this.segmentsToVertices(capSegments), this.gl.STATIC_DRAW);
+        this.gl.bufferData(this.gl.ARRAY_BUFFER, this.segmentsToVertices(this.portalCaps), this.gl.STATIC_DRAW);
     }
 
     private buildPortalCapSegments() {
@@ -571,12 +557,12 @@ export class Renderer {
         return capSegments;
     }
 
-    private readSegment(view: DataView, offset: number): Segment {
+    private readSegment(view: DataView, offset: number, extent = this.aspectRatio): Segment {
         return [[
-            uint16ToCoord(view.getUint16(offset + worldStatePacket.segmentStartXOffset, true), -this.aspectRatio, this.aspectRatio),
+            uint16ToCoord(view.getUint16(offset + worldStatePacket.segmentStartXOffset, true), -extent, extent),
             uint16ToCoord(view.getUint16(offset + worldStatePacket.segmentStartYOffset, true), -1.0, 1.0)
         ], [
-            uint16ToCoord(view.getUint16(offset + worldStatePacket.segmentEndXOffset, true), -this.aspectRatio, this.aspectRatio),
+            uint16ToCoord(view.getUint16(offset + worldStatePacket.segmentEndXOffset, true), -extent, extent),
             uint16ToCoord(view.getUint16(offset + worldStatePacket.segmentEndYOffset, true), -1.0, 1.0)
         ]];
     }
@@ -640,6 +626,11 @@ export class Renderer {
         const headerSize = gameStatePacket.headerBytes + numPlayers * gameStatePacket.playerHeaderBytes;
         if (buffer.byteLength < headerSize) return;
 
+        const extraBytes = (buffer.byteLength - headerSize) % gameStatePacket.segmentBytes;
+        if (extraBytes !== 0 && extraBytes !== Float32Array.BYTES_PER_ELEMENT) return;
+        const segmentEnd = buffer.byteLength - extraBytes;
+        const extent = extraBytes ? view.getFloat32(segmentEnd, true) : this.aspectRatio;
+        if (!Number.isFinite(extent) || extent <= 0) return;
         let offset = gameStatePacket.headerBytes;
         let segmentOffset = headerSize;
 
@@ -650,7 +641,7 @@ export class Renderer {
             offset += gameStatePacket.playerHeaderBytes;
 
             const segmentBytes = numSegments * gameStatePacket.segmentBytes;
-            if (segmentOffset + segmentBytes > buffer.byteLength) {
+            if (segmentOffset + segmentBytes > segmentEnd) {
                 return;
             }
 
@@ -664,11 +655,11 @@ export class Renderer {
             const segments: Segment[] = [];
 
             if (this.inCountdown && player.spawnPosition === null && numSegments > 0) {
-                player.spawnPosition = this.readSegment(view, segmentOffset)[0];
+                player.spawnPosition = this.readSegment(view, segmentOffset, extent)[0];
             }
 
             for (let i = 0; i < numSegments; i++) {
-                segments.push(this.readSegment(view, segmentOffset));
+                segments.push(this.readSegment(view, segmentOffset, extent));
                 segmentOffset += gameStatePacket.segmentBytes;
             }
 
@@ -688,9 +679,6 @@ export class Renderer {
             if (!player || !player.motion.snapshot(head, state.tick)) continue;
             player.segments = player.motion.segments;
             player.dead = head.dead;
-            if (head.index === this.localIndex) {
-                this.pendingTurns = this.pendingTurns.filter(turn => turn.s > state.ack);
-            }
         }
     }
 
@@ -720,8 +708,9 @@ export class Renderer {
             const authoritative = local.segments.slice(0, head.segmentIndex + 1 - head.segments.length).concat(head.segments);
             trail = this.playing && this.clock?.synced && !head.dead && !this.inCountdown
                 ? predictTrail({ tick: head.tick, direction: head.direction, segments: authoritative },
-                    this.pendingTurns, this.clock.serverTickNow(), this.moveSpeed, this.lineWidth,
-                    [...this.players.values()].filter(player => player !== local).map(player => player.segments))
+                    this.connection.pendingTurns, this.clock.serverTickNow(), this.moveSpeed, this.lineWidth,
+                    [this.fieldSegments, this.worldSegments, this.portalCaps, this.portalSegments,
+                        ...Array.from(this.players.values()).filter(player => player !== local).map(player => player.segments)])
                 : authoritative;
         }
         this.uploadRenderedTrail(local, trail, inputWindow + snapshotHistory);
@@ -741,11 +730,11 @@ export class Renderer {
         this.gl.clear(this.gl.COLOR_BUFFER_BIT);
 
         this.gl.useProgram(this.playerProgram);
-        if (this.fieldSegmentCount > 0) {
+        if (this.fieldSegments.length > 0) {
             this.gl.bindVertexArray(this.fieldVao);
             this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.fieldVbo);
             this.setColor(neutralColor);
-            this.gl.drawArrays(this.gl.TRIANGLES, 0, verticesPerSegment * this.fieldSegmentCount);
+            this.gl.drawArrays(this.gl.TRIANGLES, 0, verticesPerSegment * this.fieldSegments.length);
         }
 
         if (this.worldSegments.length > 0) {
@@ -778,11 +767,11 @@ export class Renderer {
             }
         }
 
-        if (this.portalCapSegmentCount > 0) {
+        if (this.portalCaps.length > 0) {
             this.gl.bindVertexArray(this.portalCapVao);
             this.gl.bindBuffer(this.gl.ARRAY_BUFFER, this.portalCapVbo);
             this.setColor(neutralColor);
-            this.gl.drawArrays(this.gl.TRIANGLES, 0, verticesPerSegment * this.portalCapSegmentCount);
+            this.gl.drawArrays(this.gl.TRIANGLES, 0, verticesPerSegment * this.portalCaps.length);
         }
 
         this.updateRemoteHeads();

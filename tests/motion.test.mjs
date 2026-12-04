@@ -66,3 +66,28 @@ test('interpolation follows the trail across a corner instead of cutting diagona
     assert.ok(Math.abs(x - 0.15) < 1e-9);
     assert.equal(y, 0);
 });
+
+test('a rewound corner never draws a retreat beyond the server correction', () => {
+    const motion = new MotionHistory();
+    motion.snapshot(head(0.44), 88);
+    motion.snapshot(head(0.5), 100);
+    assert.deepEqual(motion.trailAt(100).at(-1)[1], [0.5, 0]);
+    motion.snapshot({ ...head(0), segmentIndex: 1, direction: 0,
+        segments: [[[0, 0], [0.45, 0]], [[0.448, 0.002], [0.448, 0.057]]] }, 101);
+    assert.deepEqual(motion.trailAt(88).at(-1)[1], [0.44, 0]);
+    for (const tick of [90, 96, 100.01, 100.5]) {
+        const [x, y] = motion.trailAt(tick).at(-1)[1];
+        assert.ok(x >= 0.44 && x <= 0.45 && y >= 0 && y <= 0.057);
+    }
+    assert.deepEqual(motion.trailAt(101).at(-1)[1], [0.448, 0.057]);
+});
+
+test('opponents resume within the interpolation buffer after a snapshot outage', () => {
+    const clock = new PlayoutClock();
+    clock.observe(100, 0);
+    clock.sample(0);
+    for (let ms = 16; ms < 500; ms += 16) clock.sample(ms);
+    assert.equal(clock.sample(499), 100);
+    clock.observe(130, 500);
+    assert.ok(clock.sample(500) >= 124);
+});

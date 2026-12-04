@@ -1,4 +1,4 @@
-import { tickRate } from '../shared/model.js';
+import { directionToVector, tickRate } from '../shared/model.js';
 import type { Segment } from '../shared/model.js';
 import type { HeadState } from '../shared/protocol.js';
 export type TimedHead = HeadState & { tick: number };
@@ -10,6 +10,16 @@ export class MotionHistory {
     snapshot(head: HeadState, tick: number) {
         if (this.head && tick <= this.head.tick) return false;
         this.patch(head.segmentIndex + 1 - head.segments.length, head.segments, tick);
+        const firstIndex = head.segmentIndex + 1 - head.segments.length;
+        while (this.samples.length) {
+            const prior = this.samples.at(-1)!;
+            if (prior.segmentIndex < firstIndex || prior.segmentIndex >= head.segmentIndex) break;
+            const corner = head.segments[prior.segmentIndex - firstIndex][1];
+            const oldEnd = prior.segments.at(-1)![1];
+            const [dx, dy] = directionToVector(prior.direction);
+            if ((corner[0] - oldEnd[0]) * dx + (corner[1] - oldEnd[1]) * dy >= 0) break;
+            this.samples.pop();
+        }
         this.head = { ...head, tick };
         this.samples.push(this.head);
         if (this.samples.length > 32) this.samples.shift();
@@ -35,6 +45,7 @@ export class MotionHistory {
         const trail = this.segments.slice(0, next.segmentIndex + 1);
         const start = next.segmentIndex + 1 - next.segments.length;
         next.segments.forEach((segment, i) => { trail[start + i] = [[...segment[0]], [...segment[1]]]; });
+        if (tick >= next.tick || previous.segmentIndex < start) return trail;
         // Interpolate observed travel: identical idle/dead snapshots have zero movement.
         let distance = 0;
         for (let i = Math.max(start, previous.segmentIndex); i < trail.length; i++) {
@@ -77,10 +88,10 @@ export class PlayoutClock {
         // Rendering can start before the first snapshot establishes the server timeline.
         if (this.latest === 0) return 0;
         const delay = Math.min(6, 2 + this.jitter * 2);
-        const target = this.latest + (now - this.received) * tickRate / 1000 - delay;
+        const target = Math.min(this.latest, this.latest + (now - this.received) * tickRate / 1000 - delay);
         const step = Math.max(0, now - this.lastFrame) * tickRate / 1000;
-        this.tick = this.tick === null ? target : Math.max(this.tick, Math.min(target, this.tick + step * 1.1));
-        this.tick = Math.min(this.latest, this.tick);
+        this.tick = this.tick === null || target - this.tick > 6
+            ? target : Math.max(this.tick, Math.min(target, this.tick + step * 1.1));
         this.lastFrame = now;
         return this.tick;
     }

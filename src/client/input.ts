@@ -26,9 +26,8 @@ export class InputManager {
     }
 
     private sendDirection(direction: Direction) {
-        if (!this.socket.connected) return;
-        const { seq, tick } = this.renderer.onLocalTurn(direction);
-        this.socket.emit("input", { d: direction, s: seq, t: tick });
+        const tick = this.renderer.turnTick(direction);
+        if (tick !== null) this.socket.sendTurn(direction, tick);
     }
 
     private onTouchEnd(e: TouchEvent) {

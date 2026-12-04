@@ -13,7 +13,9 @@ FROM node:24-trixie-slim AS production
 WORKDIR /app
 
 COPY package*.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+RUN npm ci --omit=dev \
+    && node --input-type=module -e "await import('@fails-components/webtransport-transport-http3-quiche')" \
+    && npm cache clean --force
 COPY --from=builder /app/build ./build
 COPY --from=builder /app/dist ./dist
 RUN chown -R node:node /app

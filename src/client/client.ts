@@ -70,7 +70,7 @@ const attemptConnection = () => {
 
 attemptConnection();
 
-const renderer = new Renderer(parseFloat(localStorage.getItem("aspectRatio") || "1.5"));
+const renderer = new Renderer(parseFloat(localStorage.getItem("aspectRatio") || "1.5"), socket);
 const inputManager = new InputManager(socket, renderer);
 const clock = new Clock();
 renderer.setClock(clock);
@@ -145,16 +145,15 @@ socket.on("session", (sessionID: string) => {
     socket.connect();
 })
 
-socket.on("connect", () => {
+socket.on("connect", (sameSession: boolean) => {
     document.getElementById("join-data")?.remove();
-    clock.start(socket);
+    clock.start(socket, sameSession);
     inputManager.start();
     renderer.renderLoop();
 })
 
-const applySettings = (gameSettings: GameSettings) => {
+const showSettings = (gameSettings: GameSettings) => {
     localStorage.setItem("aspectRatio", gameSettings.aspectRatio.toString());
-    renderer.updateGameSettings(gameSettings);
     speedSlider.value = gameSettings.moveSpeed.toString();
     lineWidthSlider.value = gameSettings.lineWidth.toString();
     aspectRatioSlider.value = gameSettings.aspectRatio.toString();
@@ -164,7 +163,10 @@ const applySettings = (gameSettings: GameSettings) => {
     maxPortalsSlider.value = gameSettings.maxPortals.toString();
     updateSettingsDisplay();
 };
-socket.on("game_settings", applySettings);
+socket.on("game_settings", (settings: GameSettings) => {
+    renderer.updateGameSettings(settings);
+    showSettings(settings);
+});
 
 socket.on("connect_error", err => {
     if (err.message === "invalid session") {
@@ -183,7 +185,7 @@ socket.on("game_tail", state => {
 
 socket.on('sync', (state: GameSync) => {
     renderer.synchronize(state);
-    applySettings(state.settings);
+    showSettings(state.settings);
 });
 
 socket.on("world_state", (buffer: ArrayBuffer) => {

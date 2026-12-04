@@ -14,8 +14,8 @@ export class Clock {
     private bestRttTime = 0;
     private started = false;
 
-    start(socket: Connection) {
-        this.bestRtt = Infinity;
+    start(socket: Connection, sameSession: boolean) {
+        if (!sameSession) this.bestRtt = Infinity;
         if (this.started) { socket.emit("time_sync", { c: performance.now() }, true); return; }
         this.started = true;
         socket.on("time_sync", (msg: { c: number; s: number }) => this.onPong(msg.c, msg.s));

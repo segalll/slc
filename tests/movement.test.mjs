@@ -39,3 +39,16 @@ test('parallel trails can collide through their combined width', () => {
     const predicted = predictTrail(head, [], 115, 0.3, 0.002, [[[[0.5, 0.003], [0.6, 0.003]]]]);
     assert.ok(Math.abs(predicted.at(-1)[1][0] - 0.5) < 1e-9);
 });
+
+test('prediction stops at its own older trail and can leave the previous corner', () => {
+    const state = { ...head, segments: [line(0.5), [[0.3, -0.5], [0.3, 0]], [[0.3, 0], [0.45, 0]]] };
+    assert.ok(Math.abs(predictTrail(state, [], 115, 0.3, 0.002).at(-1)[1][0] - 0.498) < 1e-9);
+    assert.equal(predictTrail({ ...state, segments: state.segments.slice(1) }, [], 115, 0.3, 0.002).at(-1)[1][0], 0.525);
+});
+
+test('a snapshot outage caps movement and a fresh snapshot resumes it', () => {
+    const held = predictTrail(head, [], 115, 0.3, 0.002);
+    assert.deepEqual(predictTrail(head, [], 145, 0.3, 0.002), held);
+    const fresh = { ...head, tick: 145, segments: [[[0, 0], [0.675, 0]]] };
+    assert.ok(Math.abs(predictTrail(fresh, [], 146, 0.3, 0.002).at(-1)[1][0] - 0.68) < 1e-9);
+});
